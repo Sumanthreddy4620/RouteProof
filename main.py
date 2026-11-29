@@ -1,9 +1,10 @@
 import logging
 import os
 import sqlite3
+from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
+from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from time import perf_counter
 from typing import Annotated
@@ -13,11 +14,23 @@ import httpx
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, StringConstraints
+
+from provider import (
+    ATTEMPT_TIMEOUT_SECONDS,
+    ModelTarget,
+    ProviderAttempt,
+    ProviderError,
+    demo_completion,
+    read_target,
+    request_completion,
+)
+from router import CLASSIFIER_UNAVAILABLE, choose_route, classify_route
 
 
 logger = logging.getLogger(__name__)
-TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
+CACHE_TTL_SECONDS = 60
+CACHE_MAX_ENTRIES = 128
 
 
 class ChatRequest(BaseModel):
@@ -33,25 +46,6 @@ class ChatResponse(BaseModel):
     estimated_cost_usd: str | None
 
 
-class Usage(BaseModel):
-    prompt_tokens: TokenCount
-    completion_tokens: TokenCount
-
-
-class Message(BaseModel):
-    content: str
-
-
-class Choice(BaseModel):
-    message: Message
-
-
-class Completion(BaseModel):
-    model: Annotated[str, Field(min_length=1)]
-    choices: Annotated[list[Choice], Field(min_length=1)]
-    usage: Usage | None = None
-
-
 @dataclass
 class ChatLog:
     request_id: str
@@ -60,10 +54,26 @@ class ChatLog:
     input_tokens: int | None = None
     output_tokens: int | None = None
     estimated_cost_usd: str | None = None
+    cache_status: str | None = None
+    route_tier: str | None = None
+    route_reason: str | None = None
+    routed_model: str | None = None
+    attempts: list[ProviderAttempt] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class CachedChat:
+    expires_at: float
+    route_tier: str
+    route_reason: str
+    routed_model: str
+    model: str
+    answer: str
 
 
 def init_db(db_path: Path) -> None:
     with closing(sqlite3.connect(db_path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
         db.execute("""
             CREATE TABLE IF NOT EXISTS chat_requests (
                 request_id TEXT PRIMARY KEY NOT NULL,
@@ -75,9 +85,48 @@ def init_db(db_path: Path) -> None:
                 latency_ms REAL NOT NULL,
                 status TEXT NOT NULL,
                 http_status INTEGER NOT NULL,
-                provider_status INTEGER
+                provider_status INTEGER,
+                cache_hit INTEGER NOT NULL DEFAULT 0,
+                route_tier TEXT,
+                route_reason TEXT,
+                routed_model TEXT
             )
         """)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(chat_requests)")}
+        for name, definition in (
+            ("cache_hit", "INTEGER NOT NULL DEFAULT 0"),
+            ("route_tier", "TEXT"),
+            ("route_reason", "TEXT"),
+            ("routed_model", "TEXT"),
+        ):
+            if name not in columns:
+                db.execute(f"ALTER TABLE chat_requests ADD COLUMN {name} {definition}")
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS provider_attempts (
+                request_id TEXT NOT NULL REFERENCES chat_requests(request_id),
+                attempt_number INTEGER NOT NULL,
+                model TEXT NOT NULL,
+                is_fallback INTEGER NOT NULL,
+                http_status INTEGER,
+                latency_ms REAL NOT NULL,
+                error TEXT,
+                purpose TEXT NOT NULL DEFAULT 'completion',
+                input_tokens INTEGER,
+                output_tokens INTEGER,
+                estimated_cost_usd TEXT,
+                PRIMARY KEY (request_id, attempt_number)
+            )
+        """)
+        attempt_columns = {row[1] for row in db.execute("PRAGMA table_info(provider_attempts)")}
+        for name, definition in (
+            ("purpose", "TEXT NOT NULL DEFAULT 'completion'"),
+            ("input_tokens", "INTEGER"),
+            ("output_tokens", "INTEGER"),
+            ("estimated_cost_usd", "TEXT"),
+        ):
+            if name not in attempt_columns:
+                db.execute(f"ALTER TABLE provider_attempts ADD COLUMN {name} {definition}")
 
 
 def save_log(db_path: Path, log: ChatLog, http_status: int, latency_ms: float) -> None:
@@ -86,77 +135,67 @@ def save_log(db_path: Path, log: ChatLog, http_status: int, latency_ms: float) -
             """
             INSERT INTO chat_requests (
                 request_id, model, input_tokens, output_tokens, estimated_cost_usd,
-                latency_ms, status, http_status, provider_status
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                latency_ms, status, http_status, provider_status, cache_hit,
+                route_tier, route_reason, routed_model
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 log.request_id, log.model, log.input_tokens, log.output_tokens,
                 log.estimated_cost_usd, latency_ms,
                 "success" if http_status < 400 else "error", http_status, log.provider_status,
+                log.cache_status == "HIT",
+                log.route_tier, log.route_reason, log.routed_model,
             ),
         )
-
-
-def read_rate(name: str) -> Decimal | None:
-    raw = os.getenv(name, "").strip()
-    if not raw:
-        return None
-    try:
-        rate = Decimal(raw)
-    except InvalidOperation:
-        raise RuntimeError(f"{name} must be a nonnegative USD price") from None
-    if not rate.is_finite() or rate < 0:
-        raise RuntimeError(f"{name} must be a nonnegative USD price")
-    return rate
-
-
-def demo_completion(_request: httpx.Request) -> httpx.Response:
-    return httpx.Response(200, json={
-        "model": "demo",
-        "choices": [{"message": {"content": "This is a simulated reply from RouteProof."}}],
-        "usage": {"prompt_tokens": 0, "completion_tokens": 0},
-    })
+        db.executemany(
+            """
+            INSERT INTO provider_attempts (
+                request_id, attempt_number, model, is_fallback, http_status, latency_ms, error,
+                purpose, input_tokens, output_tokens, estimated_cost_usd
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                (
+                    log.request_id, number, a.model, a.is_fallback, a.http_status, a.latency_ms, a.error,
+                    a.purpose, a.usage.prompt_tokens if a.usage else None,
+                    a.usage.completion_tokens if a.usage else None, a.estimated_cost_usd,
+                )
+                for number, a in enumerate(log.attempts, start=1)
+            ),
+        )
 
 
 def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         mode = os.getenv("ROUTEPROOF_MODE", "demo")
+        router_mode = os.getenv("ROUTEPROOF_ROUTER", "rules")
+        if router_mode not in {"rules", "hybrid"}:
+            raise RuntimeError("ROUTEPROOF_ROUTER must be rules or hybrid")
         if mode == "demo":
-            base_url, model, headers = "http://demo.invalid", "demo", {}
+            demo_url = httpx.URL("http://demo.invalid/chat/completions")
+            primary = ModelTarget("demo", demo_url, "", Decimal(0), Decimal(0))
+            strong = ModelTarget("demo-strong", demo_url, "", Decimal(0), Decimal(0))
+            fallback = ModelTarget("demo-fallback", demo_url, "", Decimal(0), Decimal(0))
             provider_transport = httpx.MockTransport(demo_completion)
-            input_rate = output_rate = Decimal(0)
         elif mode == "live":
-            base_url = os.getenv("LLM_BASE_URL", "").strip()
-            model = os.getenv("LLM_MODEL", "").strip()
-            key = os.getenv("LLM_API_KEY", "").strip()
-            if not (base_url and model and key):
-                raise RuntimeError("Live mode requires LLM_BASE_URL, LLM_MODEL, and LLM_API_KEY")
-            try:
-                url = httpx.URL(base_url)
-            except httpx.InvalidURL:
-                raise RuntimeError("LLM_BASE_URL is not a valid provider URL") from None
-            local_http = url.scheme == "http" and url.host in {"localhost", "127.0.0.1", "::1"}
-            if not url.host or not (url.scheme == "https" or local_http):
-                raise RuntimeError("LLM_BASE_URL must use HTTPS or local HTTP")
-            if url.userinfo or url.query or url.fragment:
-                raise RuntimeError("LLM_BASE_URL cannot contain credentials, a query, or a fragment")
-            headers = {"Authorization": f"Bearer {key}"}
+            primary = read_target("LLM")
+            strong = read_target("LLM_STRONG", primary)
+            fallback = read_target("LLM_FALLBACK", primary)
             provider_transport = transport
-            input_rate = read_rate("LLM_INPUT_USD_PER_MILLION")
-            output_rate = read_rate("LLM_OUTPUT_USD_PER_MILLION")
-            if (input_rate is None) != (output_rate is None):
-                raise RuntimeError("Set both token prices or leave both unset")
         else:
             raise RuntimeError("ROUTEPROOF_MODE must be demo or live")
 
         app.state.db_path = Path(os.getenv("ROUTEPROOF_DB_PATH", "routeproof.sqlite3"))
         await run_in_threadpool(init_db, app.state.db_path)
-        app.state.model = model
-        app.state.input_rate = input_rate
-        app.state.output_rate = output_rate
+        app.state.primary = primary
+        app.state.strong = strong
+        app.state.fallback = fallback
+        app.state.router_mode = router_mode
+        # shortcut: cache is per process, use shared storage when running multiple workers.
+        app.state.cache = OrderedDict()
         async with httpx.AsyncClient(
-            base_url=base_url, headers=headers, transport=provider_transport, timeout=15.0
+            transport=provider_transport, timeout=ATTEMPT_TIMEOUT_SECONDS
         ) as client:
             app.state.provider = client
             yield
@@ -184,6 +223,11 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
                 response = JSONResponse({"detail": "Request logging is unavailable"}, status_code=503)
             if response is not None:
                 response.headers["X-Request-ID"] = log.request_id
+                if log.cache_status:
+                    response.headers["X-Cache"] = log.cache_status
+                if log.route_tier and log.route_reason:
+                    response.headers["X-Route-Tier"] = log.route_tier
+                    response.headers["X-Route-Reason"] = log.route_reason
         return response
 
     @app.get("/health")
@@ -193,39 +237,76 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @app.post("/v1/chat")
     async def chat(body: ChatRequest, request: Request) -> ChatResponse:
         log = request.state.chat_log
-        log.model = app.state.model
+        cache = app.state.cache
+        # The routing policy and model configuration are fixed for this cache's lifetime.
+        cache_key = body.prompt
+        bypass_cache = any(
+            directive.strip().lower() == "no-store"
+            for header in request.headers.getlist("Cache-Control")
+            for directive in header.split(",")
+        )
+        log.cache_status = "BYPASS" if bypass_cache else "MISS"
+        if not bypass_cache and cache_key in cache:
+            cached = cache[cache_key]
+            if perf_counter() < cached.expires_at:
+                cache.move_to_end(cache_key)
+                log.cache_status = "HIT"
+                log.route_tier, log.route_reason = cached.route_tier, cached.route_reason
+                log.routed_model = cached.routed_model
+                log.model, log.input_tokens, log.output_tokens = cached.model, 0, 0
+                log.estimated_cost_usd = "0"
+                return ChatResponse(
+                    request_id=log.request_id, model=cached.model, answer=cached.answer,
+                    input_tokens=0, output_tokens=0, estimated_cost_usd="0",
+                )
+            del cache[cache_key]
+
+        primary = app.state.primary
+        strong = app.state.strong
+        tier, reason = choose_route(body.prompt)
+        if tier == "cheap" and strong is not None and app.state.router_mode == "hybrid":
+            tier, reason = await classify_route(app.state.provider, primary, body.prompt, log.attempts)
+
+        selected = primary
+        if tier == "strong":
+            if strong is None:
+                tier, reason = "cheap", f"strong_unconfigured:{reason}"
+            else:
+                selected = strong
+        log.route_tier, log.route_reason, log.routed_model = tier, reason, selected.model
+
+        fallback = app.state.fallback
+        if fallback and fallback.model == selected.model and fallback.url == selected.url:
+            fallback = None
         try:
-            upstream = await app.state.provider.post(
-                "chat/completions",
-                json={"model": log.model, "messages": [{"role": "user", "content": body.prompt}]},
+            completion = await request_completion(
+                app.state.provider, body.prompt, selected, fallback, log.attempts
             )
-            log.provider_status = upstream.status_code
-            upstream.raise_for_status()
-            completion = Completion.model_validate_json(upstream.content)
-        except httpx.TimeoutException:
-            raise HTTPException(504, "Model provider timed out") from None
-        except httpx.HTTPStatusError as exc:
-            if exc.response.status_code == 429:
-                raise HTTPException(503, "Model provider rate limit reached") from None
-            raise HTTPException(502, "Model provider rejected the request") from None
-        except httpx.RequestError:
-            raise HTTPException(502, "Could not contact the model provider") from None
-        except ValidationError:
-            raise HTTPException(502, "Model provider returned an invalid chat response") from None
+        except ProviderError as exc:
+            log.model = log.attempts[-1].model
+            raise HTTPException(exc.status_code, str(exc)) from None
+        finally:
+            if log.attempts:
+                log.provider_status = log.attempts[-1].http_status
 
         log.model = completion.model
+        answer = completion.choices[0].message.content
         if completion.usage is not None:
             log.input_tokens = completion.usage.prompt_tokens
             log.output_tokens = completion.usage.completion_tokens
-            if app.state.input_rate is not None:
-                cost = (
-                    log.input_tokens * app.state.input_rate
-                    + log.output_tokens * app.state.output_rate
-                ) / 1_000_000
-                log.estimated_cost_usd = str(cost)
+        completion_attempt = log.attempts[-1]
+        log.estimated_cost_usd = completion_attempt.estimated_cost_usd
+
+        if not bypass_cache and not completion_attempt.is_fallback and reason != CLASSIFIER_UNAVAILABLE:
+            cache[cache_key] = CachedChat(
+                perf_counter() + CACHE_TTL_SECONDS, tier, reason, selected.model, log.model, answer
+            )
+            cache.move_to_end(cache_key)
+            if len(cache) > CACHE_MAX_ENTRIES:
+                cache.popitem(last=False)
 
         return ChatResponse(
-            request_id=log.request_id, model=log.model, answer=completion.choices[0].message.content,
+            request_id=log.request_id, model=log.model, answer=answer,
             input_tokens=log.input_tokens, output_tokens=log.output_tokens,
             estimated_cost_usd=log.estimated_cost_usd,
         )
