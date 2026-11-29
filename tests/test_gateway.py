@@ -486,6 +486,77 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 502)
         self.assertEqual([(row["model"], row["is_fallback"]) for row in self.attempts(response)], [("backup", 0)] * 3)
 
+    async def test_agent_feeds_tool_results_back_and_logs_all_model_turns(self):
+        sequence = iter([("lookup", {"sku": "atlas", "field": "price"}),
+                         ("calculator", {"operation": "multiply", "left": 12.5, "right": 4}), None])
+        sent = []
+
+        def provider(request):
+            payload = json.loads(request.content)
+            self.assertEqual(payload["model"], "strong-model")
+            self.assertEqual([tool["function"]["name"] for tool in payload["tools"]], ["calculator", "lookup"])
+            sent.append(payload["messages"])
+            call = next(sequence)
+            message = {"content": "50"} if call is None else {"content": None, "tool_calls": [{
+                "id": f"call_{len(sent)}", "type": "function",
+                "function": {"name": call[0], "arguments": json.dumps(call[1])},
+            }]}
+            return httpx.Response(200, json={
+                "model": "strong-model", "choices": [{"message": message}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 50},
+            })
+
+        with patch.dict(os.environ, {
+            "LLM_STRONG_MODEL": "strong-model",
+            "LLM_STRONG_INPUT_USD_PER_MILLION": "5",
+            "LLM_STRONG_OUTPUT_USD_PER_MILLION": "20",
+        }):
+            async with self.client(provider) as client:
+                response = await client.post("/v1/agent", json={"prompt": "Multi-step task. Find the cost of four ATLAS."})
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["X-Route-Tier"], "strong")
+        self.assertEqual(response.headers["X-Cache"], "BYPASS")
+        result = response.json()
+        self.assertEqual((result["status"], result["steps"], result["answer"]), ("completed", 3, "50"))
+        self.assertEqual([(event["step"], event["name"], event["result"]) for event in result["tool_calls"]],
+                         [(1, "lookup", "12.5"), (2, "calculator", "50")])
+        for step, value in enumerate(("12.5", "50"), start=1):
+            message = sent[step][-1]
+            self.assertEqual((message["role"], message["tool_call_id"], json.loads(message["content"])),
+                             ("tool", f"call_{step}", {"value": value}))
+            self.assertEqual(sent[step][-2]["tool_calls"][0]["id"], message["tool_call_id"])
+        self.assertEqual(result["estimated_cost_usd"], "0.0045")
+        row = self.logged_request(response)
+        self.assertEqual((row["input_tokens"], row["output_tokens"]), (300, 150))
+        self.assertEqual(len(self.attempts(response)), 3)
+
+    async def test_agent_returns_tool_errors_to_model_and_stops_at_step_limit(self):
+        count = 0
+
+        def provider(request):
+            nonlocal count
+            count += 1
+            messages = json.loads(request.content)["messages"]
+            if count > 1:
+                self.assertEqual(json.loads(messages[-1]["content"]), {"error": "Cannot divide by zero"})
+            return httpx.Response(200, json={
+                "model": "requested-model", "choices": [{"message": {"tool_calls": [{
+                    "id": f"call_{count}", "type": "function", "function": {
+                        "name": "calculator", "arguments": '{"operation":"divide","left":1,"right":0}',
+                    },
+                }]}}],
+            })
+
+        async with self.client(provider) as client:
+            response = await client.post("/v1/agent", json={"prompt": "Perform arithmetic"})
+
+        self.assertEqual(response.status_code, 200)
+        result = response.json()
+        self.assertEqual((result["status"], result["steps"], result["answer"]), ("step_limit", 5, None))
+        self.assertEqual([event["error"] for event in result["tool_calls"]], ["Cannot divide by zero"] * 4)
+        self.assertEqual(len(self.attempts(response)), 5)
+
     async def test_startup_upgrades_existing_database_without_losing_rows(self):
         with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("""

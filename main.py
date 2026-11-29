@@ -1,6 +1,7 @@
 import logging
 import os
 import sqlite3
+from asyncio import timeout
 from collections import OrderedDict
 from contextlib import asynccontextmanager, closing
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
+from agent import AgentResult, run_agent
 from provider import (
     ATTEMPT_TIMEOUT_SECONDS,
     ModelTarget,
@@ -31,6 +33,7 @@ from router import CLASSIFIER_UNAVAILABLE, choose_route, classify_route
 logger = logging.getLogger(__name__)
 CACHE_TTL_SECONDS = 60
 CACHE_MAX_ENTRIES = 128
+AGENT_TIMEOUT_SECONDS = 60
 
 
 class ChatRequest(BaseModel):
@@ -43,6 +46,11 @@ class ChatResponse(BaseModel):
     answer: str
     input_tokens: int | None
     output_tokens: int | None
+    estimated_cost_usd: str | None
+
+
+class AgentResponse(AgentResult):
+    request_id: str
     estimated_cost_usd: str | None
 
 
@@ -165,6 +173,21 @@ def save_log(db_path: Path, log: ChatLog, http_status: int, latency_ms: float) -
         )
 
 
+def record_agent_usage(log: ChatLog) -> None:
+    if not log.attempts:
+        return
+    log.provider_status = log.attempts[-1].http_status
+    usage = [a.usage for a in log.attempts if a.usage is not None]
+    if len(usage) == len(log.attempts):
+        input_tokens = sum(u.prompt_tokens for u in usage)
+        output_tokens = sum(u.completion_tokens for u in usage)
+        if input_tokens <= 2**63 - 1 and output_tokens <= 2**63 - 1:
+            log.input_tokens, log.output_tokens = input_tokens, output_tokens
+    costs = [Decimal(a.estimated_cost_usd) for a in log.attempts if a.estimated_cost_usd is not None]
+    if len(costs) == len(log.attempts):
+        log.estimated_cost_usd = str(sum(costs, Decimal(0)))
+
+
 def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -204,7 +227,7 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def log_chat_request(request: Request, call_next):
-        if request.method != "POST" or request.url.path.rstrip("/") != "/v1/chat":
+        if request.method != "POST" or request.url.path.rstrip("/") not in {"/v1/chat", "/v1/agent"}:
             return await call_next(request)
 
         start = perf_counter()
@@ -234,6 +257,26 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     async def health():
         return {"status": "ok"}
 
+    async def select_models(prompt: str, log: ChatLog) -> tuple[ModelTarget, ModelTarget | None]:
+        primary = app.state.primary
+        strong = app.state.strong
+        tier, reason = choose_route(prompt)
+        if tier == "cheap" and strong is not None and app.state.router_mode == "hybrid":
+            tier, reason = await classify_route(app.state.provider, primary, prompt, log.attempts)
+
+        selected = primary
+        if tier == "strong":
+            if strong is None:
+                tier, reason = "cheap", f"strong_unconfigured:{reason}"
+            else:
+                selected = strong
+        log.route_tier, log.route_reason, log.routed_model = tier, reason, selected.model
+
+        fallback = app.state.fallback
+        if fallback and fallback.model == selected.model and fallback.url == selected.url:
+            fallback = None
+        return selected, fallback
+
     @app.post("/v1/chat")
     async def chat(body: ChatRequest, request: Request) -> ChatResponse:
         log = request.state.chat_log
@@ -261,26 +304,10 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
                 )
             del cache[cache_key]
 
-        primary = app.state.primary
-        strong = app.state.strong
-        tier, reason = choose_route(body.prompt)
-        if tier == "cheap" and strong is not None and app.state.router_mode == "hybrid":
-            tier, reason = await classify_route(app.state.provider, primary, body.prompt, log.attempts)
-
-        selected = primary
-        if tier == "strong":
-            if strong is None:
-                tier, reason = "cheap", f"strong_unconfigured:{reason}"
-            else:
-                selected = strong
-        log.route_tier, log.route_reason, log.routed_model = tier, reason, selected.model
-
-        fallback = app.state.fallback
-        if fallback and fallback.model == selected.model and fallback.url == selected.url:
-            fallback = None
+        selected, fallback = await select_models(body.prompt, log)
         try:
             completion = await request_completion(
-                app.state.provider, body.prompt, selected, fallback, log.attempts
+                app.state.provider, [{"role": "user", "content": body.prompt}], selected, fallback, log.attempts
             )
         except ProviderError as exc:
             log.model = log.attempts[-1].model
@@ -290,16 +317,16 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
                 log.provider_status = log.attempts[-1].http_status
 
         log.model = completion.model
-        answer = completion.choices[0].message.content
+        answer = completion.choices[0].message.content or ""
         if completion.usage is not None:
             log.input_tokens = completion.usage.prompt_tokens
             log.output_tokens = completion.usage.completion_tokens
         completion_attempt = log.attempts[-1]
         log.estimated_cost_usd = completion_attempt.estimated_cost_usd
 
-        if not bypass_cache and not completion_attempt.is_fallback and reason != CLASSIFIER_UNAVAILABLE:
+        if not bypass_cache and not completion_attempt.is_fallback and log.route_reason != CLASSIFIER_UNAVAILABLE:
             cache[cache_key] = CachedChat(
-                perf_counter() + CACHE_TTL_SECONDS, tier, reason, selected.model, log.model, answer
+                perf_counter() + CACHE_TTL_SECONDS, log.route_tier, log.route_reason, selected.model, log.model, answer
             )
             cache.move_to_end(cache_key)
             if len(cache) > CACHE_MAX_ENTRIES:
@@ -309,6 +336,32 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
             request_id=log.request_id, model=log.model, answer=answer,
             input_tokens=log.input_tokens, output_tokens=log.output_tokens,
             estimated_cost_usd=log.estimated_cost_usd,
+        )
+
+    @app.post("/v1/agent")
+    async def agent(body: ChatRequest, request: Request) -> AgentResponse:
+        log = request.state.chat_log
+        log.cache_status = "BYPASS"
+        try:
+            async with timeout(AGENT_TIMEOUT_SECONDS):
+                selected, fallback = await select_models(body.prompt, log)
+                result = await run_agent(app.state.provider, body.prompt, selected, fallback, log.attempts)
+        except ProviderError as exc:
+            log.model = log.attempts[-1].model
+            raise HTTPException(exc.status_code, str(exc)) from None
+        except TimeoutError:
+            if log.attempts:
+                last = log.attempts[-1]
+                log.model = last.model
+                if last.http_status is None and last.error is None:
+                    last.error = "Agent deadline exceeded"
+            raise HTTPException(504, "Agent deadline exceeded") from None
+        finally:
+            record_agent_usage(log)
+
+        log.model = result.model
+        return AgentResponse(
+            **result.model_dump(), request_id=log.request_id, estimated_cost_usd=log.estimated_cost_usd
         )
 
     return app

@@ -1,6 +1,6 @@
 # RouteProof
 
-RouteProof is a local FastAPI gateway for text chat. It routes prompts to a cheap or strong OpenAI-compatible model, retries temporary failures, and records routing decisions and provider attempts in SQLite.
+RouteProof is a local FastAPI gateway for text chat and a small tool-calling agent. It routes prompts to a cheap or strong OpenAI-compatible model, retries temporary failures, and records routing decisions and provider attempts in SQLite.
 
 ## Run the local demo
 
@@ -75,12 +75,38 @@ The cache stores up to 128 prompts, route decisions, and successful replies in m
 
 ## Inspect the request log
 
-The `chat_requests` table in `routeproof.sqlite3` records request IDs, timestamps, token counts, estimated cost, latency before the SQLite write, gateway status, final provider status, and cache hits. `route_tier`, `route_reason`, and `routed_model` describe the initial selection. `model` records the resulting model, which can differ after fallback. The `provider_attempts` table stores one row per upstream call with `purpose` set to `routing` or `completion` and records any reported usage and estimated cost. Use those attempt rows to measure classifier overhead. The response and `chat_requests` usage fields describe the final completion. Startup upgrades existing databases and preserves their rows. Prompts, answers, and API keys are excluded from SQLite. Use `ROUTEPROOF_DB_PATH` to choose a different database file.
+The `chat_requests` table in `routeproof.sqlite3` records request IDs, timestamps, token counts, estimated cost, latency before the SQLite write, gateway status, final provider status, and cache hits. `route_tier`, `route_reason`, and `routed_model` describe the initial selection. `model` records the resulting model, which can differ after fallback. The `provider_attempts` table stores one row per upstream call with `purpose` set to `routing` or `completion` and records any reported usage and estimated cost. Use those attempt rows to measure classifier overhead. A chat row's usage fields describe the final completion. An agent row totals every attempt when each one has the required usage or pricing fields. Startup upgrades existing databases and preserves their rows. Prompts, answers, and API keys are excluded from SQLite. Use `ROUTEPROOF_DB_PATH` to choose a different database file.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import sqlite3; print(sqlite3.connect('routeproof.sqlite3').execute('SELECT * FROM chat_requests ORDER BY created_at DESC LIMIT 5').fetchall())"
 .\.venv\Scripts\python.exe -c "import sqlite3; print(sqlite3.connect('routeproof.sqlite3').execute('SELECT * FROM provider_attempts ORDER BY rowid DESC LIMIT 10').fetchall())"
 ```
+
+## Run the agent
+
+In the [interactive API docs](http://127.0.0.1:8000/docs), open `POST /v1/agent` and send:
+
+```json
+{"prompt":"Multi-step task. Use lookup to find the price of SKU ATLAS, then use the calculator to compute that value * 4. Return only the number."}
+```
+
+The demo returns `50` after three model steps. The trace shows the `lookup` result of `12.5`, then a `calculator` call that multiplies it by `4`. The calculator supports addition, subtraction, multiplication, and division with bounded numeric operands. The lookup tool reads `price`, `stock`, or `category` from a fixed local catalog.
+
+The gateway selects a route once per task. The agent runs up to five model turns and four tool calls, with a 60-second deadline. Each turn uses the gateway's retry and fallback behavior. Agent requests bypass the reply cache. The response includes `status`, `answer`, `steps`, and the tool calls the gateway executed. The attempt records share the request ID. The estimated total includes classification and model turns when every attempt has a reported cost.
+
+Demo mode simulates model turns for the sample prompt formats and executes the actual tools. In live mode, use models that support local function calling. [Groq local tool calling](https://console.groq.com/docs/tool-use/local-tool-calling)
+
+## Run the agent evaluation
+
+Start or restart Uvicorn from the project folder in one terminal. Check that `POST /v1/agent` appears in the [interactive API docs](http://127.0.0.1:8000/docs). Run this from the project folder in another terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m evals
+```
+
+The runner sends the 24 fixed cases in `eval_cases.json` to `/v1/agent`. It scores the final answer, the required successful tool calls and their arguments in order, and whether the agent finishes within the case's step budget. A case passes when all three checks pass. A demo run checks that the gateway, tools, and scorer are wired together. Use a live gateway to measure model behavior.
+
+Use `--delay 8` to space out a live run, `--limit 5` to try a subset, or `--output phase4-results.json` to save the summary and individual results. Use `--base-url` if Uvicorn is listening on a different port. The runner exits with code `1` if any case fails and code `2` if it cannot reach a gateway that exposes the agent endpoint.
 
 ## Run the tests
 

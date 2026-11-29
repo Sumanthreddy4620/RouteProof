@@ -6,10 +6,12 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from time import perf_counter
-from typing import Annotated
+from typing import Annotated, Literal
 
 import httpx
 from pydantic import BaseModel, Field, ValidationError
+
+from agent_demo import demo_agent_message
 
 
 ATTEMPT_TIMEOUT_SECONDS = 10
@@ -23,12 +25,25 @@ class Usage(BaseModel):
     completion_tokens: TokenCount
 
 
+class ToolFunction(BaseModel):
+    name: Annotated[str, Field(min_length=1, max_length=64)]
+    arguments: Annotated[str, Field(max_length=2048)]
+
+
+class ToolCall(BaseModel):
+    id: Annotated[str, Field(min_length=1, max_length=128)]
+    type: Literal["function"]
+    function: ToolFunction
+
+
 class Message(BaseModel):
-    content: str
+    content: str | None = None
+    tool_calls: list[ToolCall] | None = None
 
 
 class Choice(BaseModel):
     message: Message
+    finish_reason: str | None = None
 
 
 class Completion(BaseModel):
@@ -137,25 +152,29 @@ def retry_after_seconds(value: str | None) -> float:
 
 
 async def fetch_completion(
-    client: httpx.AsyncClient, target: ModelTarget, prompt: str, attempt: ProviderAttempt,
-    *, system_prompt: str | None, timeout_seconds: float,
+    client: httpx.AsyncClient, target: ModelTarget, messages: list[dict[str, object]], attempt: ProviderAttempt,
+    *, tools: list[dict[str, object]] | None, timeout_seconds: float,
 ) -> Completion:
     headers = {"Authorization": f"Bearer {target.api_key}"} if target.api_key else {}
-    messages = [{"role": "user", "content": prompt}]
     payload: dict[str, object] = {"model": target.model, "messages": messages}
-    if system_prompt is not None:
-        messages.insert(0, {"role": "system", "content": system_prompt})
+    if attempt.purpose == "routing":
         payload["max_completion_tokens"] = 32
         if target.url.host == "api.groq.com" and target.model in {"openai/gpt-oss-20b", "openai/gpt-oss-120b"}:
             # These models spend completion tokens on reasoning before emitting the label.
             payload["reasoning_effort"] = "low"
             payload["max_completion_tokens"] = 256
+    if tools is not None:
+        payload.update(tools=tools, tool_choice="auto", max_completion_tokens=1024)
     try:
         async with timeout(timeout_seconds):
             response = await client.post(target.url, headers=headers, json=payload)
         attempt.http_status = response.status_code
         response.raise_for_status()
-        return Completion.model_validate_json(response.content)
+        completion = Completion.model_validate_json(response.content)
+        message = completion.choices[0].message
+        if tools is None and (message.content is None or message.tool_calls):
+            raise ProviderError(502, "Model provider returned an invalid chat response")
+        return completion
     except (TimeoutError, httpx.TimeoutException):
         raise ProviderError(504, "Model provider timed out", retryable=True) from None
     except httpx.HTTPStatusError as exc:
@@ -173,13 +192,13 @@ async def fetch_completion(
 
 
 async def call_provider(
-    client: httpx.AsyncClient, target: ModelTarget, prompt: str, attempt: ProviderAttempt,
-    *, system_prompt: str | None = None, timeout_seconds: float = ATTEMPT_TIMEOUT_SECONDS,
+    client: httpx.AsyncClient, target: ModelTarget, messages: list[dict[str, object]], attempt: ProviderAttempt,
+    *, tools: list[dict[str, object]] | None = None, timeout_seconds: float = ATTEMPT_TIMEOUT_SECONDS,
 ) -> Completion:
     start = perf_counter()
     try:
         completion = await fetch_completion(
-            client, target, prompt, attempt, system_prompt=system_prompt, timeout_seconds=timeout_seconds
+            client, target, messages, attempt, tools=tools, timeout_seconds=timeout_seconds
         )
         attempt.usage = completion.usage
         if attempt.usage is not None and target.input_rate is not None and target.output_rate is not None:
@@ -197,13 +216,14 @@ async def call_provider(
 
 
 async def request_completion(
-    client: httpx.AsyncClient, prompt: str, primary: ModelTarget,
+    client: httpx.AsyncClient, messages: list[dict[str, object]], primary: ModelTarget,
     fallback: ModelTarget | None, attempts: list[ProviderAttempt],
+    *, tools: list[dict[str, object]] | None = None,
 ) -> Completion:
     async def call(target: ModelTarget, is_fallback: bool) -> Completion:
         attempt = ProviderAttempt(model=target.model, is_fallback=is_fallback)
         attempts.append(attempt)
-        return await call_provider(client, target, prompt, attempt)
+        return await call_provider(client, target, messages, attempt, tools=tools)
 
     for delay in (*RETRY_DELAYS, None):
         try:
@@ -223,6 +243,11 @@ def demo_completion(request: httpx.Request) -> httpx.Response:
     payload = json.loads(request.content)
     model = payload["model"]
     messages = payload["messages"]
+    if "tools" in payload:
+        return httpx.Response(200, json={
+            "model": model, "choices": [{"message": demo_agent_message(messages)}],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
+        })
     prompt = messages[-1]["content"]
     if messages[0]["role"] == "system":
         answer = "strong" if prompt.casefold().startswith("put together a customer support assistant") else "cheap"

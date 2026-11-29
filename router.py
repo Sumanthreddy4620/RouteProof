@@ -45,13 +45,15 @@ async def classify_route(
     attempts.append(attempt)
     try:
         completion = await call_provider(
-            client, cheap_model, prompt, attempt,
-            system_prompt=CLASSIFIER_INSTRUCTIONS, timeout_seconds=CLASSIFY_TIMEOUT_SECONDS,
+            client, cheap_model, [
+                {"role": "system", "content": CLASSIFIER_INSTRUCTIONS},
+                {"role": "user", "content": prompt},
+            ], attempt, timeout_seconds=CLASSIFY_TIMEOUT_SECONDS,
         )
     except ProviderError:
         return "cheap", CLASSIFIER_UNAVAILABLE
 
-    label = completion.choices[0].message.content.strip().lower()
+    label = (completion.choices[0].message.content or "").strip().lower()
     if label == "strong" or label == "cheap":
         return label, "model_classification"
     attempt.error = "Invalid classifier label"
