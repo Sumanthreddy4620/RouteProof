@@ -27,7 +27,7 @@ jobs:
           docker build --tag routeproof:ci .
           docker run --detach --name routeproof-ci --publish 127.0.0.1:8000:8000 --env ROUTEPROOF_ROUTER=hybrid routeproof:ci
           trap 'docker logs routeproof-ci; docker rm --force routeproof-ci >/dev/null' EXIT
-          curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          curl --fail --silent --show-error --max-time 3 --retry 15 --retry-delay 1 --retry-all-errors http://127.0.0.1:8000/health
           python -m benchmark --output-dir reports/ci
       - uses: actions/upload-artifact@v7
         with:
