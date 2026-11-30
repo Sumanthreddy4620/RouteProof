@@ -13,13 +13,13 @@ flowchart LR
 
 ## Benchmark comparison
 
-Hybrid auto-routing matched always-strong at **36/36 tasks passed**, with **44.30% lower estimated cost** and **60.72% lower median latency**. The cheap tier uses Groq GPT-OSS 20B, and the strong tier uses Meta Muse Spark 1.3.
+Hybrid auto-routing matched always-strong at **36/36 tasks passed**, with **44.30% lower estimated cost**. The cheap tier uses Groq GPT-OSS 20B, and the strong tier uses Meta Muse Spark 1.3.
 
-| Policy | Overall | Core | Challenge | Estimated total USD | Median latency |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Always cheap | 33/36 | 24/24 | 9/12 | $0.008378 | 975 ms |
-| Always strong | 36/36 | 24/24 | 12/12 | $0.235428 | 4,075 ms |
-| Auto-routing | 36/36 | 24/24 | 12/12 | $0.131131 | 1,601 ms |
+| Policy | Overall | Core | Challenge | Estimated total USD |
+| --- | ---: | ---: | ---: | ---: |
+| Always cheap | 33/36 | 24/24 | 9/12 | $0.008378 |
+| Always strong | 36/36 | 24/24 | 12/12 | $0.235428 |
+| Auto-routing | 36/36 | 24/24 | 12/12 | $0.131131 |
 
 ![Routing benchmark cost and pass rate](docs/phase5-combined.svg)
 
@@ -96,7 +96,7 @@ The cache stores up to 128 prompts, route decisions, and successful replies in m
 
 ## Inspect the request log
 
-The `chat_requests` table in `routeproof.sqlite3` records request IDs, timestamps, token counts, estimated cost, latency before the SQLite write, gateway status, final provider status, and cache hits. `route_tier`, `route_reason`, and `routed_model` describe the initial selection. `model` records the resulting model, which can differ after fallback. The `provider_attempts` table stores one row per upstream call with `purpose` set to `routing` or `completion` and records any reported usage and estimated cost. Use those attempt rows to measure classifier overhead. A chat row's usage fields describe the final completion. An agent row totals every attempt when each one has the required usage or pricing fields. Startup upgrades existing databases and preserves their rows. Prompts, answers, and API keys are excluded from SQLite. Use `ROUTEPROOF_DB_PATH` to choose a different database file.
+The `chat_requests` table in `routeproof.sqlite3` records request IDs, timestamps, token counts, estimated cost, gateway status, final provider status, and cache hits. `route_tier`, `route_reason`, and `routed_model` describe the initial selection. `model` records the resulting model, which can differ after fallback. The `provider_attempts` table stores one row per upstream call with `purpose` set to `routing` or `completion` and records any reported usage and estimated cost. Use those attempt rows to measure classifier overhead. A chat row's usage fields describe the final completion. An agent row totals every attempt when each one has the required usage or pricing fields. Startup upgrades existing databases and preserves their rows. Prompts, answers, and API keys are excluded from SQLite. Use `ROUTEPROOF_DB_PATH` to choose a different database file.
 
 ```powershell
 .\.venv\Scripts\python.exe -c "import sqlite3; print(sqlite3.connect('routeproof.sqlite3').execute('SELECT * FROM chat_requests ORDER BY created_at DESC LIMIT 5').fetchall())"
@@ -139,7 +139,7 @@ Start the gateway and run this from a second terminal:
 
 Each of the 24 cases runs against `cheap`, `strong`, and `auto`. The runner rotates the policy order and uses the same scoring and step limits throughout. The forced policies skip classification. All three skip the reply cache and cross-model fallback, while retries stay on the selected model. Requests to `/v1/agent` that omit `policy` use the regular gateway behavior, including configured fallback.
 
-Each benchmark writes `benchmark.json` and `cost-vs-pass-rate.svg` in its output directory. The JSON report records the configuration, scores, costs, latencies, gateway errors, and per-case results. Demo mode uses simulated replies and zero provider cost. Live mode needs a configured strong model and waits six seconds between requests by default. Use `--limit 3` for a quick smoke run or `--delay 8` to give the provider more time between requests.
+Each benchmark writes `benchmark.json` and `cost-vs-pass-rate.svg` in its output directory. The JSON report records the configuration, scores, costs, gateway errors, and per-case results. Demo mode uses simulated replies and zero provider cost. Live mode needs a configured strong model and waits six seconds between requests by default. Use `--limit 3` for a quick smoke run or `--delay 8` to give the provider more time between requests.
 
 The example configuration uses these published USD rates per million tokens for Groq GPT-OSS 20B and Meta Muse Spark 1.3 in Standard mode. The benchmark estimates usage at these rates. Your provider bill may reflect credits, free-tier usage, or cached-input pricing. [Groq model pricing](https://console.groq.com/docs/model/openai/gpt-oss-20b#pricing) · [Meta model pricing](https://dev.meta.ai/models/muse-spark)
 

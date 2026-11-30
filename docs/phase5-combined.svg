@@ -26,16 +26,13 @@
 <circle cx="598" cy="107" r="5" fill="#1d4ed8"/>
 <text x="611" y="112" font-size="16" font-weight="700">Always cheap</text>
 <text x="611" y="134" font-size="13">91.67% passed | $0.008378 estimated</text>
-<text x="611" y="152" font-size="12">Median latency 975 ms</text>
 <circle cx="92.79617717112788" cy="120.82499999999999" r="9" fill="#1d4ed8" stroke="#f8fafc" stroke-width="1"/>
 <circle cx="598" cy="181" r="5" fill="#7e22ce"/>
 <text x="611" y="186" font-size="16" font-weight="700">Always strong</text>
 <text x="611" y="208" font-size="13">100.00% passed | $0.235428 estimated</text>
-<text x="611" y="226" font-size="12">Median latency 4075 ms</text>
 <circle cx="548.0" cy="100.0" r="6" fill="#7e22ce" stroke="#f8fafc" stroke-width="1"/>
 <circle cx="598" cy="255" r="5" fill="#047857"/>
 <text x="611" y="260" font-size="16" font-weight="700">Auto-routing</text>
 <text x="611" y="282" font-size="13">100.00% passed | $0.131131 estimated</text>
-<text x="611" y="300" font-size="12">Median latency 1601 ms</text>
 <circle cx="338.8999767444577" cy="100.0" r="3" fill="#047857" stroke="#f8fafc" stroke-width="1"/>
 </g></svg>
