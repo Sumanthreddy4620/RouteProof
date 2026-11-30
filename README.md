@@ -2,6 +2,27 @@
 
 RouteProof is a local FastAPI gateway for text chat and a small tool-calling agent. It routes prompts to a cheap or strong OpenAI-compatible model, retries temporary failures, and records routing decisions and provider attempts in SQLite.
 
+```mermaid
+flowchart LR
+    Client[App or benchmark] --> Gateway[FastAPI gateway]
+    Gateway --> Router[Routing policy]
+    Router --> Models[Cheap or strong model]
+    Gateway --> Tools[Agent tools: calculator and lookup]
+    Gateway --> Logs[(SQLite request and attempt logs)]
+```
+
+## Benchmark comparison
+
+Hybrid auto-routing matched always-strong at **36/36 tasks passed**, with **44.30% lower estimated cost** and **60.72% lower median latency**. The cheap tier uses Groq GPT-OSS 20B, and the strong tier uses Meta Muse Spark 1.3.
+
+| Policy | Overall | Core | Challenge | Estimated total USD | Median latency |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Always cheap | 33/36 | 24/24 | 9/12 | $0.008378 | 975 ms |
+| Always strong | 36/36 | 24/24 | 12/12 | $0.235428 | 4,075 ms |
+| Auto-routing | 36/36 | 24/24 | 12/12 | $0.131131 | 1,601 ms |
+
+![Routing benchmark cost and pass rate](docs/phase5-combined.svg)
+
 ## Run the local demo
 
 From this folder in PowerShell, using Python 3.11 or newer:
@@ -28,7 +49,7 @@ The demo uses `demo` for the cheap tier and `demo-strong` for the strong tier. I
 
 ## Connect a model provider
 
-Copy `.env.example` to `.env`. Set `ROUTEPROOF_MODE=live` and fill in `LLM_BASE_URL`, `LLM_MODEL`, and `LLM_API_KEY` for the cheap tier. The sample URL is for Groq. Choose a model from the [provider's model list](https://console.groq.com/docs/models). Use your provider's API base URL, excluding `/chat/completions`.
+Copy `.env.example` to `.env`. The example sets up Groq GPT-OSS 20B and Meta Muse Spark 1.3. To use both in live mode, set `ROUTEPROOF_MODE=live`, enter your Groq key in `LLM_API_KEY`, and enter your Meta Model API key in `LLM_STRONG_API_KEY`. Set `ROUTEPROOF_ROUTER=hybrid` to use the featured benchmark's routing mode.
 
 ```powershell
 .\.venv\Scripts\python.exe -m uvicorn main:app --env-file .env
@@ -36,7 +57,7 @@ Copy `.env.example` to `.env`. Set `ROUTEPROOF_MODE=live` and fill in `LLM_BASE_
 
 Set both USD prices per million tokens to estimate cost, or leave both blank. The estimate multiplies each reported token count by the configured rate for that token type and divides the sum by one million. The API returns the estimate as a decimal string. Missing usage or pricing leaves cost `null`. Live requests can incur provider charges. Keep the gateway bound to localhost during development. It has no client authentication.
 
-Set `LLM_STRONG_MODEL` to enable the strong tier and use `LLM_STRONG_INPUT_USD_PER_MILLION` and `LLM_STRONG_OUTPUT_USD_PER_MILLION` for its prices. It shares the cheap model's provider connection by default. To use a separate connection, set both `LLM_STRONG_BASE_URL` and `LLM_STRONG_API_KEY`.
+To use other models, set the model IDs, API base URLs, keys, and token prices for your providers. Use base URLs without `/chat/completions`. When `LLM_STRONG_BASE_URL` and `LLM_STRONG_API_KEY` are both blank, the strong model shares the cheap provider's connection.
 
 Set `LLM_FALLBACK_MODEL` to enable a backup for either tier. To use another provider for fallback, also set `LLM_FALLBACK_BASE_URL` and `LLM_FALLBACK_API_KEY`. If both are blank, the backup uses the cheap model's connection settings. Set the backup model's own prices to track its cost. When the routed model and the backup have the same model ID and provider URL, the gateway skips the duplicate fallback call.
 
@@ -55,7 +76,7 @@ Existing live configurations work with just the cheap tier. If a prompt matches 
 
 ### Adaptive routing
 
-Set `ROUTEPROOF_ROUTER=hybrid` to let the cheap model classify requests that would otherwise get `simple_prompt`. In live mode, classification runs only when `LLM_STRONG_MODEL` is configured. Known strong signals skip classification. For the remaining requests, the classifier chooses `cheap` or `strong`, and the response reports `X-Route-Reason: model_classification`. Classification makes one call with a three-second deadline. The default limit is 32 completion tokens. On Groq, GPT-OSS 20B and 120B use low reasoning effort with a 256-token limit to give the model room to return the label. If classification fails or gives an invalid label, the gateway applies the regular cheap route and skips caching that reply so the next request can try classification again.
+Set `ROUTEPROOF_ROUTER=hybrid` to let the cheap model classify requests that would otherwise get `simple_prompt`. In live mode, classification runs only when `LLM_STRONG_MODEL` is configured. Known strong signals skip classification. For the remaining requests, the classifier chooses `cheap` or `strong`, and the response reports `X-Route-Reason: model_classification`. Classification makes one call with a three-second deadline. The default limit is 32 completion tokens. The featured setup uses GPT-OSS 20B on Groq for classification with low reasoning effort and a 256-token limit. If classification fails or gives an invalid label, the gateway applies the regular cheap route and skips caching that reply so the next request can try classification again.
 
 To try the simulated classifier, start a demo server from a separate PowerShell terminal:
 
@@ -69,7 +90,7 @@ Send `{"prompt":"Put together a customer support assistant using LangGraph"}`. T
 
 ## Retries and caching
 
-The gateway retries timeouts, network failures, and provider responses with status `408`, `429`, or `5xx`. It waits 250 ms before the first retry and 500 ms before the second. If `Retry-After` requests a longer wait, the gateway honors it up to two seconds. Beyond that it skips the remaining primary retries. It makes one fallback attempt when the primary remains unavailable and a fallback is configured. Each provider attempt has a 10-second deadline. Other errors such as invalid credentials return immediately. A timed-out call can still be billed by the provider, so the gateway estimates cost from the usage in the successful reply and can't account for unreported charges.
+The gateway retries timeouts, network failures, and provider responses with status `408`, `429`, or `5xx`. It waits 250 ms before the first retry and 500 ms before the second. If `Retry-After` requests a longer wait, the gateway honors it up to two seconds. Beyond that it skips the remaining primary retries. It makes one fallback attempt when the primary remains unavailable and a fallback is configured. Each completion attempt has a 30-second deadline. Other errors such as invalid credentials return immediately. A timed-out call can still be billed by the provider, so the gateway estimates cost from the usage in the successful reply and can't account for unreported charges.
 
 The cache stores up to 128 prompts, route decisions, and successful replies in memory per process. An exact repeat can reuse its decision and reply within 60 seconds and incurs no provider calls. Cache hits have a fresh request ID and report zero upstream tokens and cost. Fallback replies and errors are excluded from the cache. Send `Cache-Control: no-store` to bypass both cache reads and writes for a request, such as when comparing model policies.
 
@@ -108,6 +129,65 @@ The runner sends the 24 fixed cases in `eval_cases.json` to `/v1/agent`. It scor
 
 Use `--delay 8` to space out a live run, `--limit 5` to try a subset, or `--output phase4-results.json` to save the summary and individual results. Use `--base-url` if Uvicorn is listening on a different port. The runner exits with code `1` if any case fails and code `2` if it cannot reach a gateway that exposes the agent endpoint.
 
+## Compare routing policies
+
+Start the gateway and run this from a second terminal:
+
+```powershell
+.\.venv\Scripts\python.exe -m benchmark --output-dir reports/benchmark
+```
+
+Each of the 24 cases runs against `cheap`, `strong`, and `auto`. The runner rotates the policy order and uses the same scoring and step limits throughout. The forced policies skip classification. All three skip the reply cache and cross-model fallback, while retries stay on the selected model. Requests to `/v1/agent` that omit `policy` use the regular gateway behavior, including configured fallback.
+
+Each benchmark writes `benchmark.json` and `cost-vs-pass-rate.svg` in its output directory. The JSON report records the configuration, scores, costs, latencies, gateway errors, and per-case results. Demo mode uses simulated replies and zero provider cost. Live mode needs a configured strong model and waits six seconds between requests by default. Use `--limit 3` for a quick smoke run or `--delay 8` to give the provider more time between requests.
+
+The example configuration uses these published USD rates per million tokens for Groq GPT-OSS 20B and Meta Muse Spark 1.3 in Standard mode. The benchmark estimates usage at these rates. Your provider bill may reflect credits, free-tier usage, or cached-input pricing. [Groq model pricing](https://console.groq.com/docs/model/openai/gpt-oss-20b#pricing) · [Meta model pricing](https://dev.meta.ai/models/muse-spark)
+
+```dotenv
+LLM_INPUT_USD_PER_MILLION=0.075
+LLM_OUTPUT_USD_PER_MILLION=0.30
+LLM_STRONG_INPUT_USD_PER_MILLION=1.25
+LLM_STRONG_OUTPUT_USD_PER_MILLION=4.25
+```
+
+A policy's total cost is unavailable if any of its cases lacks a complete estimate. The report shows the subtotal for cases with complete data. The comparison reports the auto-routing savings versus always-strong only when both totals are known and the always-strong total is positive. It reports the pass-rate gap in percentage points regardless of pricing. Inspect the API error count before interpreting a quality gap as model behavior.
+
+### Challenge suite
+
+The core suite remains the default. The [challenge suite](eval_cases_challenge.json) adds six reasoning cases that request no tools and six workflows that require four tool calls with the correct arguments in order. The cases and expected results were fixed before the live comparison. Use live mode to measure it. The demo provider only simulates the core task formats.
+
+```powershell
+.\.venv\Scripts\python.exe -m evals --suite challenge --delay 8
+.\.venv\Scripts\python.exe -m benchmark --suite challenge --delay 8
+```
+
+The challenge benchmark writes its results to `reports/benchmark-challenge/` by default.
+
+### Combined suite
+
+```powershell
+.\.venv\Scripts\python.exe -m benchmark --suite all --delay 8
+```
+
+This runs the 24 core cases followed by the 12 challenge cases against each policy, for 108 gateway requests. With `--limit`, the runner takes the first N cases from that combined list per policy. The terminal and `reports/benchmark-all/benchmark.json` show overall, core, and challenge results.
+
+## Run with Docker
+
+```powershell
+docker build -t routeproof:local .
+docker run --rm --name routeproof -p 127.0.0.1:8000:8000 --mount type=volume,src=routeproof-data,dst=/data routeproof:local
+```
+
+The image runs as a non-root user. The named volume keeps SQLite data across container replacements. The build context includes only the source files needed at runtime and excludes `.env` and local logs. [Docker volumes](https://docs.docker.com/engine/storage/volumes/)
+
+For live mode, pass your `.env` at runtime and set the SQLite path inside the mounted volume:
+
+```powershell
+docker run --rm --name routeproof -p 127.0.0.1:8000:8000 --env-file .env -e ROUTEPROOF_DB_PATH=/data/routeproof.sqlite3 --mount type=volume,src=routeproof-data,dst=/data routeproof:local
+```
+
+For a private deployment on an existing EC2 instance with Docker, build and run the same container on the host. Use EBS-backed storage for the Docker volume and retain it if the instance will be replaced. Keep port `8000` bound to host loopback because the API has no client authentication. Connect from your machine with `ssh -N -L 8000:127.0.0.1:8000 USER@EC2_HOST`, then use the local docs and benchmark commands. [AWS EBS volumes](https://docs.aws.amazon.com/ebs/latest/userguide/ebs-volumes.html)
+
 ## Run the tests
 
 ```powershell
@@ -115,3 +195,9 @@ Use `--delay 8` to space out a live run, `--limit 5` to try a subset, or `--outp
 ```
 
 Tests use a temporary SQLite database and a mocked provider, so they run without an API key.
+
+### Continuous integration
+
+On pushes to `main` and pull requests, GitHub Actions runs the test suite, builds the Docker image, and benchmarks all three routing policies in demo mode without provider credentials. [Workflow configuration](.github/workflows/ci.yml)
+
+Each successful run publishes the JSON report and SVG chart as the downloadable `demo-benchmark` artifact.
