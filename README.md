@@ -11,6 +11,13 @@ flowchart LR
     Gateway --> Logs[(SQLite request and attempt logs)]
 ```
 
+## Design decisions
+
+- **Hybrid routing.** Rules handle clear cases immediately. A low-cost classifier evaluates prompts that fall through to the default route, limiting when routing adds a model call.
+- **Retries and fallback.** Brief delays give a provider time to recover from temporary failures. Bounded retries limit the wait, and a configured backup can serve the request if the selected model remains unavailable.
+- **SQLite logging.** A local database keeps the gateway easy to run. A shared request ID links each routing decision to individual provider attempts, making retries and estimated costs traceable.
+- **Benchmark design.** All three policies use the same prompts and scoring criteria. The benchmark bypasses the reply cache and disables cross-model fallback so pass rates and costs can be attributed to each routing policy.
+
 ## Benchmark comparison
 
 Hybrid auto-routing matched always-strong at **36/36 tasks passed**, with **44.30% lower estimated cost**. The cheap tier uses Groq GPT-OSS 20B, and the strong tier uses Meta Muse Spark 1.3.
