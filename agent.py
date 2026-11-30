@@ -9,6 +9,9 @@ from pydantic import BaseModel
 from provider import ModelTarget, ProviderAttempt, ToolCall, request_completion
 
 
+AgentPolicy = Literal["auto", "cheap", "strong"]
+AGENT_PATH = "/v1/agent"
+AGENT_CONFIG_PATH = f"{AGENT_PATH}/config"
 MAX_STEPS = 5
 MAX_TOOL_CALLS = 4
 MAX_OPERAND = 1_000_000_000
@@ -26,10 +29,12 @@ CATALOG = {
     "EMBER": {"price": "4.2", "stock": "40", "category": "markers"},
 }
 AGENT_INSTRUCTIONS = (
-    "Answer the user's task. When the user asks you to use a tool, use it. "
-    "Use lookup for facts about a catalog SKU and calculator for arithmetic. "
-    "For dependent operations, wait for the lookup result before calling calculator. "
-    "Use one tool at a time. Return only the requested answer when you are done."
+    "Answer the user's task. If the user explicitly asks for no tools, work without tools "
+    "and prefer a short, exact method over exhaustive enumeration. "
+    "Otherwise, use lookup for facts about a catalog SKU and calculator for arithmetic. "
+    "Make every explicitly requested tool call in the specified order, even if you can infer the result. "
+    "Call one tool at a time and wait for its result before using it in another call. "
+    "After completing the requested tool calls, return only the answer in the requested format."
 )
 
 
@@ -74,6 +79,13 @@ class AgentResult(BaseModel):
     answer: str | None = None
     steps: int
     tool_calls: list[ToolEvent]
+
+
+class AgentConfig(BaseModel):
+    mode: Literal["demo", "live"]
+    router: Literal["rules", "hybrid"]
+    cheap_model: str
+    strong_model: str | None
 
 
 def execute_tool(call: ToolCall, step: int) -> ToolEvent:
@@ -129,9 +141,10 @@ async def run_agent(
             return result
         calls = message.tool_calls
         if not calls:
-            if choice.finish_reason in {None, "stop"} and message.content and message.content.strip():
+            answer = (message.content or "").strip()
+            if choice.finish_reason in {None, "stop"} and answer:
                 result.status = "completed"
-                result.answer = message.content.strip()
+                result.answer = answer
             return result
         if step == MAX_STEPS:
             result.status = "step_limit"

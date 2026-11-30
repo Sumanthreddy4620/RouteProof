@@ -557,6 +557,58 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([event["error"] for event in result["tool_calls"]], ["Cannot divide by zero"] * 4)
         self.assertEqual(len(self.attempts(response)), 5)
 
+    async def test_benchmark_policies_compare_both_tiers_and_charge_only_auto_for_routing(self):
+        calls = []
+
+        def provider(request):
+            payload = json.loads(request.content)
+            is_agent_turn = "tools" in payload
+            calls.append((payload["model"], is_agent_turn))
+            answer = "ready" if is_agent_turn else "strong"
+            return httpx.Response(200, json={
+                "model": payload["model"], "choices": [{"message": {"content": answer}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 1},
+            })
+
+        with patch.dict(os.environ, {
+            "ROUTEPROOF_ROUTER": "hybrid", "LLM_STRONG_MODEL": "strong-model",
+            "LLM_STRONG_INPUT_USD_PER_MILLION": "5", "LLM_STRONG_OUTPUT_USD_PER_MILLION": "20",
+        }):
+            async with self.client(provider) as client:
+                config = (await client.get("/v1/agent/config")).json()
+                cheap = await client.post("/v1/agent", json={"prompt": "Please debug this", "policy": "cheap"})
+                strong = await client.post("/v1/agent", json={"prompt": "Reply with exactly ready", "policy": "strong"})
+                auto = await client.post("/v1/agent", json={"prompt": "Reply with exactly ready", "policy": "auto"})
+
+        self.assertEqual(config, {"mode": "live", "router": "hybrid",
+                                  "cheap_model": "requested-model", "strong_model": "strong-model"})
+        self.assertEqual([r.status_code for r in (cheap, strong, auto)], [200, 200, 200])
+        self.assertEqual([r.headers["X-Route-Reason"] for r in (cheap, strong, auto)],
+                         ["policy_cheap", "policy_strong", "model_classification"])
+        self.assertEqual([r.headers["X-Cache"] for r in (cheap, strong, auto)], ["BYPASS"] * 3)
+        self.assertEqual(calls, [("requested-model", True), ("strong-model", True),
+                                 ("requested-model", False), ("strong-model", True)])
+        self.assertEqual([r.json()["estimated_cost_usd"] for r in (cheap, strong, auto)],
+                         ["0.00003", "0.00007", "0.00010"])
+
+    async def test_benchmark_disables_cross_model_fallback_but_regular_agent_uses_it(self):
+        def provider(request):
+            model = json.loads(request.content)["model"]
+            if model == "requested-model":
+                return httpx.Response(503)
+            return httpx.Response(200, json={"model": model, "choices": [{"message": {"content": "ready"}}]})
+
+        with patch.dict(os.environ, {"LLM_FALLBACK_MODEL": "backup"}), patch("provider.sleep"):
+            async with self.client(provider) as client:
+                for policy in ("cheap", "auto"):
+                    benchmark = await client.post("/v1/agent", json={"prompt": "Hello", "policy": policy})
+                    self.assertEqual(benchmark.status_code, 502)
+                    self.assertEqual([a["model"] for a in self.attempts(benchmark)], ["requested-model"] * 3)
+                regular = await client.post("/v1/agent", json={"prompt": "Hello"})
+
+        self.assertEqual(regular.status_code, 200)
+        self.assertEqual(regular.json()["model"], "backup")
+
     async def test_startup_upgrades_existing_database_without_losing_rows(self):
         with closing(sqlite3.connect(self.db_path)) as db, db:
             db.execute("""

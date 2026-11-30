@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 from agent_demo import demo_agent_message
 
 
-ATTEMPT_TIMEOUT_SECONDS = 10
+ATTEMPT_TIMEOUT_SECONDS = 30
 RETRY_DELAYS = (0.25, 0.5)
 MAX_RETRY_AFTER_SECONDS = 2
 TokenCount = Annotated[int, Field(strict=True, ge=0, le=2**63 - 1)]
@@ -164,7 +164,7 @@ async def fetch_completion(
             payload["reasoning_effort"] = "low"
             payload["max_completion_tokens"] = 256
     if tools is not None:
-        payload.update(tools=tools, tool_choice="auto", max_completion_tokens=1024)
+        payload.update(tools=tools, tool_choice="auto", max_completion_tokens=4096)
     try:
         async with timeout(timeout_seconds):
             response = await client.post(target.url, headers=headers, json=payload)
@@ -244,23 +244,22 @@ def demo_completion(request: httpx.Request) -> httpx.Response:
     model = payload["model"]
     messages = payload["messages"]
     if "tools" in payload:
-        return httpx.Response(200, json={
-            "model": model, "choices": [{"message": demo_agent_message(messages)}],
-            "usage": {"prompt_tokens": 0, "completion_tokens": 0},
-        })
-    prompt = messages[-1]["content"]
-    if messages[0]["role"] == "system":
-        answer = "strong" if prompt.casefold().startswith("put together a customer support assistant") else "cheap"
-    elif model == "demo" and prompt == "demo:fail-primary":
-        return httpx.Response(503)
+        message = demo_agent_message(messages)
     else:
-        answer = {
-            "demo": "This is a simulated reply from RouteProof.",
-            "demo-strong": "This is a simulated reply from the strong model.",
-            "demo-fallback": "This is a simulated reply from the fallback model.",
-        }[model]
+        prompt = messages[-1]["content"]
+        if messages[0]["role"] == "system":
+            answer = "strong" if prompt.casefold().startswith("put together a customer support assistant") else "cheap"
+        elif model == "demo" and prompt == "demo:fail-primary":
+            return httpx.Response(503)
+        else:
+            answer = {
+                "demo": "This is a simulated reply from RouteProof.",
+                "demo-strong": "This is a simulated reply from the strong model.",
+                "demo-fallback": "This is a simulated reply from the fallback model.",
+            }[model]
+        message = {"content": answer}
     return httpx.Response(200, json={
         "model": model,
-        "choices": [{"message": {"content": answer}}],
+        "choices": [{"message": message}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0},
     })

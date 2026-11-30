@@ -5,16 +5,16 @@ import re
 import sys
 from decimal import Decimal
 from pathlib import Path
-from time import sleep
+from time import perf_counter, sleep
 
 import httpx
 from pydantic import BaseModel, TypeAdapter
 
-from agent import AgentResult, ToolEvent
+from agent import AGENT_PATH, AgentPolicy, AgentResult, ToolEvent
 
 
 CASES_PATH = Path(__file__).with_name("eval_cases.json")
-AGENT_PATH = "/v1/agent"
+SUITE_PATHS = {"core": CASES_PATH, "challenge": CASES_PATH.with_name("eval_cases_challenge.json")}
 NUMERIC_ANSWER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?", re.ASCII)
 
 
@@ -30,6 +30,11 @@ class EvalCase(BaseModel):
     case_sensitive: bool = False
     expected_tools: list[ExpectedTool]
     max_steps: int
+
+
+def load_suite(suite: str) -> tuple[bytes, list[EvalCase]]:
+    source = SUITE_PATHS[suite].read_bytes()
+    return source, TypeAdapter(list[EvalCase]).validate_json(source)
 
 
 def answer_matches(answer: str | None, case: EvalCase) -> bool:
@@ -96,12 +101,16 @@ def gateway_problem(client: httpx.Client) -> str | None:
     return None
 
 
-def run_case(client: httpx.Client, case: EvalCase) -> dict:
+def run_case(client: httpx.Client, case: EvalCase, policy: AgentPolicy | None = None) -> dict:
     result = None
     entry = {"id": case.id, "expected_answer": case.expected_answer}
+    body = {"prompt": case.prompt}
+    if policy is not None:
+        body["policy"] = policy
+    start = perf_counter()
     try:
         response = client.post(
-            AGENT_PATH, json={"prompt": case.prompt}, headers={"Cache-Control": "no-store"}
+            AGENT_PATH, json=body, headers={"Cache-Control": "no-store"}
         )
     except httpx.RequestError as exc:
         entry["error"] = type(exc).__name__
@@ -121,12 +130,14 @@ def run_case(client: httpx.Client, case: EvalCase) -> dict:
                 entry["estimated_cost_usd"] = payload.get("estimated_cost_usd")
         else:
             entry["error"] = f"Gateway returned HTTP {response.status_code}"
+    entry["latency_ms"] = round((perf_counter() - start) * 1000, 3)
     entry.update(score(case, result))
     return entry
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the RouteProof agent evaluation against a running gateway.")
+    parser.add_argument("--suite", choices=SUITE_PATHS, default="core", help="Fixed evaluation suite")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000", help="Gateway URL")
     parser.add_argument("--limit", type=int, help="Run only the first N cases")
     parser.add_argument("--delay", type=float, default=0, help="Seconds to wait between cases")
@@ -137,7 +148,8 @@ def main() -> int:
     if not math.isfinite(args.delay) or args.delay < 0:
         parser.error("--delay must be a finite nonnegative number")
 
-    cases = TypeAdapter(list[EvalCase]).validate_json(CASES_PATH.read_bytes())[:args.limit]
+    _, cases = load_suite(args.suite)
+    cases = cases[:args.limit]
     results = []
     with httpx.Client(base_url=args.base_url, timeout=70, trust_env=False) as client:
         if problem := gateway_problem(client):
@@ -163,7 +175,8 @@ def main() -> int:
     print(f"Passed {summary['passed']}/{summary['tasks']} tasks. "
           f"Answers {summary['answer_pass']}, tools {summary['tools_pass']}, steps {summary['steps_pass']}.")
     if args.output:
-        args.output.write_text(json.dumps({"summary": summary, "results": results}, indent=2) + "\n", encoding="utf-8")
+        report = {"suite": args.suite, "summary": summary, "results": results}
+        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
     return 0 if summary["passed"] == summary["tasks"] else 1
 

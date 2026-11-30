@@ -5,12 +5,35 @@ from unittest.mock import patch
 
 import httpx
 
-from agent import AgentResult, ToolEvent, execute_tool
-from evals import EvalCase, main, score
+from agent import MAX_STEPS, MAX_TOOL_CALLS, AgentResult, ToolEvent, execute_tool
+from evals import EvalCase, answer_matches, load_suite, main, score
 from provider import ToolCall
 
 
 class AgentEvalTests(unittest.TestCase):
+    def test_challenge_workflows_are_distinct_and_fit_the_agent_limits(self):
+        _, core = load_suite("core")
+        _, challenge = load_suite("challenge")
+        self.assertEqual(len(core), 24)
+        self.assertEqual(len(challenge), 12)
+        self.assertEqual(len({case.id for case in core + challenge}), len(core) + len(challenge))
+        workflows = [case for case in challenge if case.expected_tools]
+        self.assertEqual(len(workflows), 6)
+        for case in workflows:
+            with self.subTest(case=case.id):
+                self.assertEqual(len(case.expected_tools), MAX_TOOL_CALLS)
+                self.assertLessEqual(len(case.expected_tools) + 1, case.max_steps)
+                self.assertLessEqual(case.max_steps, MAX_STEPS)
+                for step, expected in enumerate(case.expected_tools, start=1):
+                    call = ToolCall.model_validate({
+                        "id": f"call_{step}", "type": "function", "function": {
+                            "name": expected.name, "arguments": json.dumps(expected.arguments),
+                        },
+                    })
+                    event = execute_tool(call, step)
+                    self.assertIsNone(event.error)
+                self.assertTrue(answer_matches(event.result, case))
+
     def test_unreachable_gateway_stops_before_scoring_tasks(self):
         def unreachable(request):
             raise httpx.ConnectError("refused", request=request)

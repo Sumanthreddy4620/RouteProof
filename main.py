@@ -17,7 +17,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StringConstraints
 
-from agent import AgentResult, run_agent
+from agent import AGENT_CONFIG_PATH, AGENT_PATH, AgentConfig, AgentPolicy, AgentResult, run_agent
 from provider import (
     ATTEMPT_TIMEOUT_SECONDS,
     ModelTarget,
@@ -52,6 +52,10 @@ class ChatResponse(BaseModel):
 class AgentResponse(AgentResult):
     request_id: str
     estimated_cost_usd: str | None
+
+
+class AgentRequest(ChatRequest):
+    policy: AgentPolicy | None = None
 
 
 @dataclass
@@ -100,16 +104,6 @@ def init_db(db_path: Path) -> None:
                 routed_model TEXT
             )
         """)
-        columns = {row[1] for row in db.execute("PRAGMA table_info(chat_requests)")}
-        for name, definition in (
-            ("cache_hit", "INTEGER NOT NULL DEFAULT 0"),
-            ("route_tier", "TEXT"),
-            ("route_reason", "TEXT"),
-            ("routed_model", "TEXT"),
-        ):
-            if name not in columns:
-                db.execute(f"ALTER TABLE chat_requests ADD COLUMN {name} {definition}")
-
         db.execute("""
             CREATE TABLE IF NOT EXISTS provider_attempts (
                 request_id TEXT NOT NULL REFERENCES chat_requests(request_id),
@@ -126,15 +120,24 @@ def init_db(db_path: Path) -> None:
                 PRIMARY KEY (request_id, attempt_number)
             )
         """)
-        attempt_columns = {row[1] for row in db.execute("PRAGMA table_info(provider_attempts)")}
-        for name, definition in (
-            ("purpose", "TEXT NOT NULL DEFAULT 'completion'"),
-            ("input_tokens", "INTEGER"),
-            ("output_tokens", "INTEGER"),
-            ("estimated_cost_usd", "TEXT"),
-        ):
-            if name not in attempt_columns:
-                db.execute(f"ALTER TABLE provider_attempts ADD COLUMN {name} {definition}")
+        for table, additions in {
+            "chat_requests": {
+                "cache_hit": "INTEGER NOT NULL DEFAULT 0",
+                "route_tier": "TEXT",
+                "route_reason": "TEXT",
+                "routed_model": "TEXT",
+            },
+            "provider_attempts": {
+                "purpose": "TEXT NOT NULL DEFAULT 'completion'",
+                "input_tokens": "INTEGER",
+                "output_tokens": "INTEGER",
+                "estimated_cost_usd": "TEXT",
+            },
+        }.items():
+            columns = {row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+            for name, definition in additions.items():
+                if name not in columns:
+                    db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 def save_log(db_path: Path, log: ChatLog, http_status: int, latency_ms: float) -> None:
@@ -215,6 +218,7 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
         app.state.strong = strong
         app.state.fallback = fallback
         app.state.router_mode = router_mode
+        app.state.mode = mode
         # shortcut: cache is per process, use shared storage when running multiple workers.
         app.state.cache = OrderedDict()
         async with httpx.AsyncClient(
@@ -227,7 +231,7 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
 
     @app.middleware("http")
     async def log_chat_request(request: Request, call_next):
-        if request.method != "POST" or request.url.path.rstrip("/") not in {"/v1/chat", "/v1/agent"}:
+        if request.method != "POST" or request.url.path.rstrip("/") not in {"/v1/chat", AGENT_PATH}:
             return await call_next(request)
 
         start = perf_counter()
@@ -257,9 +261,19 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
     async def health():
         return {"status": "ok"}
 
-    async def select_models(prompt: str, log: ChatLog) -> tuple[ModelTarget, ModelTarget | None]:
+    async def select_models(
+        prompt: str, log: ChatLog, policy: AgentPolicy | None = None,
+    ) -> tuple[ModelTarget, ModelTarget | None]:
         primary = app.state.primary
         strong = app.state.strong
+
+        if policy in {"cheap", "strong"}:
+            selected = primary if policy == "cheap" else strong
+            if selected is None:
+                raise HTTPException(409, "Configure LLM_STRONG_MODEL to use the strong policy")
+            log.route_tier, log.route_reason, log.routed_model = policy, f"policy_{policy}", selected.model
+            return selected, None
+
         tier, reason = choose_route(prompt)
         if tier == "cheap" and strong is not None and app.state.router_mode == "hybrid":
             tier, reason = await classify_route(app.state.provider, primary, prompt, log.attempts)
@@ -272,7 +286,7 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
                 selected = strong
         log.route_tier, log.route_reason, log.routed_model = tier, reason, selected.model
 
-        fallback = app.state.fallback
+        fallback = app.state.fallback if policy is None else None
         if fallback and fallback.model == selected.model and fallback.url == selected.url:
             fallback = None
         return selected, fallback
@@ -338,13 +352,20 @@ def create_app(transport: httpx.AsyncBaseTransport | None = None) -> FastAPI:
             estimated_cost_usd=log.estimated_cost_usd,
         )
 
-    @app.post("/v1/agent")
-    async def agent(body: ChatRequest, request: Request) -> AgentResponse:
+    @app.get(AGENT_CONFIG_PATH)
+    async def agent_config() -> AgentConfig:
+        return AgentConfig(
+            mode=app.state.mode, router=app.state.router_mode, cheap_model=app.state.primary.model,
+            strong_model=app.state.strong.model if app.state.strong else None,
+        )
+
+    @app.post(AGENT_PATH)
+    async def agent(body: AgentRequest, request: Request) -> AgentResponse:
         log = request.state.chat_log
         log.cache_status = "BYPASS"
         try:
             async with timeout(AGENT_TIMEOUT_SECONDS):
-                selected, fallback = await select_models(body.prompt, log)
+                selected, fallback = await select_models(body.prompt, log, body.policy)
                 result = await run_agent(app.state.provider, body.prompt, selected, fallback, log.attempts)
         except ProviderError as exc:
             log.model = log.attempts[-1].model

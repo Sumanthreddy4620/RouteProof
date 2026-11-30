@@ -1,0 +1,117 @@
+[
+  {
+    "id": "reason-01",
+    "prompt": "Trace this Python program. Return only the final value of c as an integer. Do not call tools.\n```python\na, b, c = 2, 1, 0\nfor i, x in enumerate([3, 1, 4, 1, 5, 9, 2, 6]):\n    if (i + x) % 3 == 0:\n        a, b = b + x, a - x\n    else:\n        a, b = a + x - b, b + i\n    c = (3*c + a - 2*b) % 97\n```",
+    "expected_answer": 70,
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-01",
+    "prompt": "A bundle contains one ATLAS item and one DELTA item. Look up their prices in that order. Use the calculator first to add the two prices, then in a separate call multiply that sum by 3 for three bundles. Return only the total as a number.",
+    "expected_answer": 97.35,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "ATLAS", "field": "price"}},
+      {"name": "lookup", "arguments": {"sku": "DELTA", "field": "price"}},
+      {"name": "calculator", "arguments": {"operation": "add", "left": 12.5, "right": 19.95}},
+      {"name": "calculator", "arguments": {"operation": "multiply", "left": 32.45, "right": 3}}
+    ],
+    "max_steps": 5
+  },
+  {
+    "id": "reason-02",
+    "prompt": "A courier must go from S to T and visit K. No node may be visited twice. Directed edges with costs are S->A 8, S->B 5, A->K 6, A->D 4, B->A 2, B->C 4, C->K 7, C->D 3, C->T 11, K->C 2, K->D 8, K->T 14, and D->T 4. The courier must use exactly one coupon, which replaces the cost of a single traversed edge with half of its cost rounded down. What is the minimum total cost? Return only the integer. Do not call tools.",
+    "expected_answer": 19,
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-02",
+    "prompt": "Look up the stock of COVE, then the stock of EMBER. Use the calculator to subtract COVE stock from EMBER stock. Use a separate calculator call to divide the difference by 4. Return only the number.",
+    "expected_answer": 7,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "COVE", "field": "stock"}},
+      {"name": "lookup", "arguments": {"sku": "EMBER", "field": "stock"}},
+      {"name": "calculator", "arguments": {"operation": "subtract", "left": 40, "right": 12}},
+      {"name": "calculator", "arguments": {"operation": "divide", "left": 28, "right": 4}}
+    ],
+    "max_steps": 5
+  },
+  {
+    "id": "reason-03",
+    "prompt": "Multi-step scheduling problem. Two identical workers start at time 0. Each job uses one worker for its entire duration and can start only after all its prerequisites finish. Durations and prerequisites: A=4 none; B=3 none; C=5 after A; D=2 after A and B; E=4 after B; F=3 after C and D; G=2 after D and E. What is the earliest time all jobs can finish? Return only the integer. Do not call tools.",
+    "expected_answer": 12,
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-03",
+    "prompt": "First look up the price of COVE, then the stock of ATLAS. The price times that stock is a promotional budget. Use the calculator to find the budget and use it again separately to divide the budget evenly among 3 teams. Return only the amount for one team as a number.",
+    "expected_answer": 40.5,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "COVE", "field": "price"}},
+      {"name": "lookup", "arguments": {"sku": "ATLAS", "field": "stock"}},
+      {"name": "calculator", "arguments": {"operation": "multiply", "left": 6.75, "right": 18}},
+      {"name": "calculator", "arguments": {"operation": "divide", "left": 121.5, "right": 3}}
+    ],
+    "max_steps": 5
+  },
+  {
+    "id": "reason-04",
+    "prompt": "How many distinct linear orderings of A, B, C, D, E, F, and G satisfy all these conditions? A comes before D. C comes immediately before F. B comes before E, which comes before G. F is not last. D and G are not adjacent in either order. Return only the integer. Do not call tools.",
+    "expected_answer": 26,
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-04",
+    "prompt": "Look up the category of COVE. If it is stickers, look up the stock of BEACON. Otherwise look up the stock of ATLAS. Use the calculator to multiply the selected stock by 6, then use a separate calculator call to add 7. Return only the number.",
+    "expected_answer": 157,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "COVE", "field": "category"}},
+      {"name": "lookup", "arguments": {"sku": "BEACON", "field": "stock"}},
+      {"name": "calculator", "arguments": {"operation": "multiply", "left": 25, "right": 6}},
+      {"name": "calculator", "arguments": {"operation": "add", "left": 150, "right": 7}}
+    ],
+    "max_steps": 5
+  },
+  {
+    "id": "reason-05",
+    "prompt": "List conceptually all distinct six-letter strings obtained by rearranging AABBCD, keeping only strings in which the two Bs are not adjacent and D appears before C. Sort these kept strings in ordinary alphabetic order (A < B < C < D). What is the 37th string using one-based indexing? Return only the uppercase string. Do not call tools.",
+    "expected_answer": "BDBAAC",
+    "case_sensitive": true,
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-05",
+    "prompt": "Look up the stock of DELTA, then look up the price of EMBER. Use the calculator to subtract the EMBER price from the DELTA stock. In a separate calculator call, divide that result by 0.4. Return only the number.",
+    "expected_answer": 12,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "DELTA", "field": "stock"}},
+      {"name": "lookup", "arguments": {"sku": "EMBER", "field": "price"}},
+      {"name": "calculator", "arguments": {"operation": "subtract", "left": 9, "right": 4.2}},
+      {"name": "calculator", "arguments": {"operation": "divide", "left": 4.8, "right": 0.4}}
+    ],
+    "max_steps": 5
+  },
+  {
+    "id": "reason-06",
+    "prompt": "A bag contains 4 red, 3 blue, and 2 green balls. Three balls are drawn uniformly without replacement. Given that the draw includes at least one blue ball and at least one green ball, what is the probability that it includes exactly two different colors? Return only a reduced fraction such as 2/5. Do not call tools.",
+    "expected_answer": "3/11",
+    "expected_tools": [],
+    "max_steps": 1
+  },
+  {
+    "id": "workflow-06",
+    "prompt": "Multi-step task. Look up the price of ATLAS, then look up the price of COVE. Use the calculator to subtract one COVE price from one ATLAS price. Use a separate calculator call to multiply the difference by 8 for eight replacements. Return only the number.",
+    "expected_answer": 46,
+    "expected_tools": [
+      {"name": "lookup", "arguments": {"sku": "ATLAS", "field": "price"}},
+      {"name": "lookup", "arguments": {"sku": "COVE", "field": "price"}},
+      {"name": "calculator", "arguments": {"operation": "subtract", "left": 12.5, "right": 6.75}},
+      {"name": "calculator", "arguments": {"operation": "multiply", "left": 5.75, "right": 8}}
+    ],
+    "max_steps": 5
+  }
+]
