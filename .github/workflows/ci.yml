@@ -1,0 +1,36 @@
+name: RouteProof CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: python -m pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Run all three policies against the demo container
+        run: |
+          docker build --tag routeproof:ci .
+          docker run --detach --name routeproof-ci --publish 127.0.0.1:8000:8000 --env ROUTEPROOF_ROUTER=hybrid routeproof:ci
+          trap 'docker logs routeproof-ci; docker rm --force routeproof-ci >/dev/null' EXIT
+          curl --fail --silent --show-error --retry 15 --retry-delay 1 --retry-connrefused http://127.0.0.1:8000/health
+          python -m benchmark --output-dir reports/ci
+      - uses: actions/upload-artifact@v7
+        with:
+          name: demo-benchmark
+          path: reports/ci/
+          if-no-files-found: error
